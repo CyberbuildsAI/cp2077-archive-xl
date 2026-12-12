@@ -1,0 +1,102 @@
+name: Build and release
+
+# Builds ArchiveXL with xmake and packages it with the repo's own script (tools/dist/package-mod.ps1).
+# - A push to a maintained branch, or a manual run: the zips are kept as a build artifact.
+# - A published GitHub release: the zips are also attached to that release.
+# The version in the zip's name comes from set_version in xmake.lua; a release's tag must be "v" plus that version.
+
+on:
+  push:
+    branches:
+      - patch-*
+      - edge
+    paths:
+      - src/**
+      - lib/**
+      - scripts/**
+      - vendor/**
+      - xmake.lua
+      - tools/dist/**
+      - bundle/**
+      - .github/workflows/release.yml
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build ${{ github.ref_name }}
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          submodules: recursive
+
+      - name: Set up xmake
+        uses: xmake-io/github-action-setup-xmake@v1
+        with:
+          xmake-version: latest
+
+      - name: Configure
+        run: xmake f -p windows -a x64 -m release -y
+
+      - name: Build
+        run: xmake -y
+
+      - name: Check the packed bundle archive
+        shell: pwsh
+        run: |
+          # bundle/packed/archive/pc/mod/ArchiveXL.archive is packed from bundle/source with WolvenKit on a PC and
+          # committed (git add -f: the folder is ignored). It must not be older than the bundle's source.
+          $archive = "bundle/packed/archive/pc/mod/ArchiveXL.archive"
+          if (-not (Test-Path $archive)) { throw "$archive is not in the repo. Pack bundle/ with WolvenKit and commit it with git add -f." }
+          git fetch --quiet --unshallow 2>$null
+          $packed = [int](git log -1 --format=%ct -- $archive)
+          $source = [int](git log -1 --format=%ct -- bundle/source bundle/ArchiveXL.cpmodproj)
+          if ($source -gt $packed) { throw "bundle/source changed after the packed archive was committed. Pack it again with WolvenKit and commit it." }
+
+      - name: Package
+        shell: pwsh
+        run: ./tools/dist/package-mod.ps1 -ReleaseBin "build/windows/x64/release/ArchiveXL.dll"
+
+      - name: Check the packages
+        shell: pwsh
+        run: |
+          $version = & ./tools/dist/steps/get-version.ps1
+          $zip = "build/dist/ArchiveXL-$version.zip"
+          $pdb = "build/dist/ArchiveXL-$version-pdb.zip"
+          foreach ($f in $zip, $pdb) {
+            if (-not (Test-Path $f) -or (Get-Item $f).Length -eq 0) { throw "Missing or empty package: $f" }
+          }
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $names = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path $zip)).Entries.FullName
+          if ($names -notcontains "red4ext/plugins/ArchiveXL/ArchiveXL.dll") { throw "ArchiveXL.dll is not in $zip" }
+          if ($names | Where-Object { $_ -match '\\' }) { throw "Entry names with backslashes in $zip" }
+          Get-FileHash -Algorithm SHA256 $zip, $pdb | Format-List
+          Add-Content -LiteralPath $env:GITHUB_ENV -Encoding UTF8 -Value "PACKAGE_VERSION=$version"
+
+      - name: Keep the packages as a build artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: ArchiveXL-${{ env.PACKAGE_VERSION }}-${{ github.sha }}
+          path: build/dist/*.zip
+          if-no-files-found: error
+
+      - name: Check the release's tag against the version
+        if: github.event_name == 'release'
+        shell: pwsh
+        run: |
+          if ("${{ github.event.release.tag_name }}" -ne "v${env:PACKAGE_VERSION}") {
+            throw "The release's tag is ${{ github.event.release.tag_name }} but xmake.lua builds version ${env:PACKAGE_VERSION}. Set the version in xmake.lua, or tag the release v${env:PACKAGE_VERSION}."
+          }
+
+      - name: Attach the packages to the release
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "${{ github.event.release.tag_name }}" (Get-ChildItem build/dist/*.zip).FullName --clobber --repo "${{ github.repository }}"
